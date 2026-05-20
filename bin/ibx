@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IBX_PREFIX="${IBX_PREFIX:-ibx-repo}"
+IBX_INSTALL_SCRIPT="${IBX_INSTALL_SCRIPT:-$HOME/.config/ibx/install-tools.sh}"
+
+log() {
+    echo "[ibx] $*" >&2
+}
+
+die() {
+    echo "[ibx] error: $*" >&2
+    exit 1
+}
+
+sanitize_name() {
+    printf '%s' "$1" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed 's/[^a-z0-9-]/-/g; s/-\+/-/g; s/^-//; s/-$//'
+}
+
+derive_sandbox_name() {
+    local agent="$1"
+    local dir_part
+    dir_part="$(sanitize_name "$(basename "$PWD")")"
+    printf '%s-%s-%s' "$IBX_PREFIX" "$dir_part" "$(sanitize_name "$agent")"
+}
+
+# --- Main ---
+
+if [[ "${1:-}" != "run" ]]; then
+    exec sbx "$@"
+fi
+
+shift  # consume "run"
+
+for arg in "$@"; do
+    if [[ "$arg" == "--name" || "$arg" == --name=* ]]; then
+        exec sbx run "$@"
+    fi
+done
+
+AGENT="${1:-}"
+[[ -n "$AGENT" ]] || die "Usage: ibx run <agent>"
+
+SANDBOX_NAME="$(derive_sandbox_name "$AGENT")"
+log "Sandbox: $SANDBOX_NAME"
+
+if [[ ! -f "$IBX_INSTALL_SCRIPT" ]]; then
+    die "Install script not found: '$IBX_INSTALL_SCRIPT'. Create it or set IBX_INSTALL_SCRIPT."
+fi
+
+# Attempt creation. sbx exits non-zero with "already exists" if the sandbox
+# is already present — treat that as a warm start, not an error.
+create_output="$(sbx create --name "$SANDBOX_NAME" "$AGENT" . 2>&1)" \
+    && { created=true; printf '%s\n' "$create_output" >&2; } \
+    || created=false
+
+
+if $created; then
+    # Newly created — provision it. EXIT trap ensures cleanup on any failure,
+    # including Ctrl+C, before the sandbox is fully ready.
+    _cleanup() {
+        trap - EXIT
+        log "Cleaning up sandbox '$SANDBOX_NAME'..."
+        sbx rm "$SANDBOX_NAME" >&2 2>/dev/null || true
+    }
+    trap _cleanup EXIT
+
+    log "Provisioning with $(basename "$IBX_INSTALL_SCRIPT")..."
+    sbx cp "$IBX_INSTALL_SCRIPT" "$SANDBOX_NAME:/tmp/ibx-install.sh" >&2
+    sbx exec "$SANDBOX_NAME" -- bash /tmp/ibx-install.sh >&2
+
+    trap - EXIT
+    log "Sandbox ready."
+elif printf '%s\n' "$create_output" | grep -q "already exists"; then
+    log "Sandbox exists, connecting..."
+else
+    die "Failed to create sandbox '$SANDBOX_NAME'."
+fi
+
+exec sbx run "$SANDBOX_NAME"
